@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: always
   # hotset main with the auto.json that `hotset auto` writes, and llama.cpp
   # b12992, the release hotset-server is built against.
-  HOTSET_COMMIT: 409f697e606c50d4a49756b5d5b1f019154277e1
+  HOTSET_COMMIT: 94a903d507df42d267613e39db32b39bf7e1d664
   LLAMA_CPP_COMMIT: a274a3948fa5c917d54a3f28fe8af74bca513688
 
 jobs:
