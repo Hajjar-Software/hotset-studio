@@ -2,7 +2,8 @@
 //! system's `curl`, which ships with Windows 10+, macOS and Linux, so this
 //! program carries no TLS stack.
 
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
@@ -63,16 +64,32 @@ pub fn parse(link: &str) -> Result<(String, Option<String>), String> {
 /// Lists the GGUF files of `repo`, split parts grouped into one choice.
 // shortcut: reads the first page of the listing only (1000 entries on
 // 2026-12-22); follow its `Link` header when a repo with more files matters.
-pub fn list(repo: &str) -> Result<Vec<Choice>, String> {
+pub fn list(repo: &str, token: Option<&str>) -> Result<Vec<Choice>, String> {
+    use std::io::Write;
     let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
-    let out = Command::new("curl")
-        .args(["-sSfL", "--connect-timeout", "10", "--max-time", "60"])
+    let mut child = Command::new("curl")
+        .args([
+            "-sSfL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "60",
+            "-K",
+            "-",
+        ])
         .args(["-A", "hotset-studio", &url])
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("curl: {e}; install curl to download models"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_config(token).as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "{repo}: {} (private and gated models need a login this program does not do)",
+            "{repo}: {}; private and gated models need a Hugging Face token with access to them (settings)",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
@@ -93,6 +110,53 @@ pub fn list(repo: &str) -> Result<Vec<Choice>, String> {
         })
     });
     Ok(choices(files.collect()))
+}
+
+/// File in the data folder with the token set on the page.
+pub const TOKEN_FILE: &str = "hf-token";
+
+/// The Hugging Face token and where it came from: the page, `HF_TOKEN`, or
+/// the file `huggingface-cli login` writes.
+pub fn token(data: &Path) -> Option<(String, &'static str)> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let read = |path: PathBuf| {
+        let text = std::fs::read_to_string(path).ok()?;
+        let token = text.trim();
+        is_token(token).then(|| token.to_owned())
+    };
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let cli = var("HF_TOKEN_PATH").or_else(|| {
+        var("HF_HOME")
+            .or_else(|| var(home).map(|h| h.join(".cache").join("huggingface")))
+            .map(|dir| dir.join("token"))
+    });
+    let env = std::env::var("HF_TOKEN").ok();
+    read(data.join(TOKEN_FILE))
+        .map(|t| (t, "studio"))
+        .or_else(|| {
+            env.map(|t| t.trim().to_owned())
+                .filter(|t| is_token(t))
+                .map(|t| (t, "HF_TOKEN"))
+        })
+        .or_else(|| cli.and_then(read).map(|t| (t, "huggingface-cli login")))
+}
+
+/// Accepts the characters Hugging Face tokens are made of, which also
+/// cannot break out of the quoted line of [`curl_config`].
+pub fn is_token(token: &str) -> bool {
+    (1..=256).contains(&token.len())
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// curl configuration, read with `-K -` from standard input so the token
+/// never shows in the process list. curl sends the header only to
+/// huggingface.co, not to the download host it redirects to.
+pub fn curl_config(token: Option<&str>) -> String {
+    token.map_or_else(String::new, |t| {
+        format!("header = \"Authorization: Bearer {t}\"\n")
+    })
 }
 
 /// URL of a file of `repo` on the main branch.
@@ -188,6 +252,19 @@ mod tests {
         }
         assert!(check_path("..\\x.gguf").is_err());
         assert!(check_path("/x.gguf").is_err());
+    }
+
+    #[test]
+    fn tokens_go_to_curl_quoted_and_odd_ones_are_refused() {
+        assert_eq!(
+            curl_config(Some("hf_abc.1-2")),
+            "header = \"Authorization: Bearer hf_abc.1-2\"\n"
+        );
+        assert_eq!(curl_config(None), "");
+        assert!(is_token("hf_AbC123"));
+        for bad in ["", "a\"b", "a b", "a\nb", "a\\b", &"x".repeat(257)] {
+            assert!(!is_token(bad), "{bad:?}");
+        }
     }
 
     #[test]

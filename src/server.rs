@@ -1,5 +1,5 @@
-//! The `hotset-server` child process: llama.cpp's server on a plan, always
-//! on the same API port, and its speed read from `/metrics`.
+//! The `hotset-server` child process: llama.cpp's server on a plan, on a
+//! loopback port the API forwards to, and its speed read from `/metrics`.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};

@@ -18,6 +18,8 @@ pub struct Settings {
     pub context: u32,
     /// Port of the OpenAI-compatible API, the same for every model.
     pub api_port: u16,
+    /// Serve the API to other machines, with a key; off keeps it on this one.
+    pub lan: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +30,7 @@ impl Default for Settings {
             memory: String::new(),
             context: 8192,
             api_port: 8080,
+            lan: false,
         }
     }
 }
@@ -91,6 +94,31 @@ impl Settings {
     }
 }
 
+/// Writes a secret that only this user may read.
+pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut options = std::fs::File::options();
+    options.write(true).create(true).truncate(true);
+    // Windows keeps the per-user data folder private to its user already.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        // `mode` applies to new files only.
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(fail)?;
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    options
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(fail)
+}
+
 /// The per-user data folder of this program.
 pub fn data_dir() -> PathBuf {
     let var = |name| std::env::var_os(name).map(PathBuf::from);
@@ -134,6 +162,22 @@ mod tests {
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), Ok(s));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_are_written_for_the_owner_only_also_over_an_open_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hotset-studio-key-{}", std::process::id()));
+        let path = dir.join("api-key");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

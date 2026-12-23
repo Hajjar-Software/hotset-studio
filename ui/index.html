@@ -48,7 +48,7 @@ code { background:var(--bg); padding:1px 5px; border-radius:4px; }
     <div id="server"></div>
   </section>
   <section aria-labelledby="h-job" id="job-section" hidden>
-    <h2 id="h-job">Task</h2>
+    <h2 id="h-job">Tasks</h2>
     <div id="job"></div>
   </section>
   <section aria-labelledby="h-models">
@@ -79,9 +79,16 @@ code { background:var(--bg); padding:1px 5px; border-radius:4px; }
       <div><label for="s-context">Context tokens</label><input id="s-context" name="context" type="number" min="256"></div>
       <div><label for="s-port">API port</label><input id="s-port" name="api_port" type="number" min="1" max="65535"></div>
       <div><label for="s-bin">Programs folder (empty: next to studio, then PATH)</label><input id="s-bin" name="bin_dir"></div>
+      <div><label for="s-lan"><input id="s-lan" name="lan" type="checkbox" style="width:auto"> API for other machines (with a key)</label>
+        <span class="muted">Traffic is not encrypted: use it on networks you trust.</span></div>
       <div style="align-self:end"><button class="primary" type="submit">Save</button> <span id="saved" class="muted"></span></div>
     </form>
     <p class="muted">After changing memory or context, prepare the model again.</p>
+    <form id="hf" class="row" style="margin-top:12px">
+      <div style="flex:1"><label for="hf-token">Hugging Face token, for gated and private models (<span id="hf-state"></span>)</label>
+        <input id="hf-token" type="password" autocomplete="off" placeholder="hf_…"></div>
+      <button type="submit">Save token</button><button type="button" id="hf-clear">Remove</button>
+    </form>
   </section>
 </main>
 <div id="toast" role="alert"></div>
@@ -115,7 +122,7 @@ async function refresh() {
 }
 
 function render() {
-  const s = state, busy = s.job && s.job.job.running, srv = s.server;
+  const s = state, srv = s.server, home = s.api.replace(/\/v1$/, '');
   // server
   if (!srv) {
     set('#server', '<p class="muted">No model running. Prepare one below, then start it.</p>');
@@ -135,23 +142,24 @@ function render() {
         <div class="stat"><div class="v">${tps(predicted)}</div><div class="l">tokens/s, plan predicts${model && model.auto && !model.auto.plan ? ' (fits in memory)' : predicted == null ? ' (after optimize)' : ''}</div></div>
         <div class="stat"><div class="v">${tps(srv.prompt_tokens_per_second)}</div><div class="l">prompt tokens/s</div></div>
       </div>
-      <button class="primary" ${srv.status !== 'ready' || busy ? 'disabled' : ''} onclick="act('/api/measure')">Speed test</button>
-      <a href="http://127.0.0.1:${srv.port}/" target="_blank" rel="noopener"><button ${srv.status !== 'ready' ? 'disabled' : ''}>Open chat</button></a>
+      <button class="primary" ${srv.status !== 'ready' ? 'disabled' : ''} onclick="act('/api/measure')">Speed test</button>
+      <a href="${esc(home)}/" target="_blank" rel="noopener"><button ${srv.status !== 'ready' ? 'disabled' : ''}>Open chat</button></a>
       <button onclick="act('/api/stop')">Stop</button>
       <details ${logOpen ? 'open' : ''} ontoggle="logOpen = this.open"><summary class="muted">Server log</summary><pre>${esc(srv.log)}</pre></details>`);
   }
-  // job
-  $('#job-section').hidden = !s.job;
-  if (s.job) {
-    const j = s.job.job, pct = j.total ? Math.round(100 * j.done / j.total) : null;
+  // tasks
+  $('#job-section').hidden = !s.tasks.length;
+  const shown = s.tasks.find(t => t.state === 'running') || [...s.tasks].reverse().find(t => t.state !== 'queued');
+  set('#job', s.tasks.map(j => {
+    const pct = j.total ? Math.round(100 * j.done / j.total) : null;
     const amount = j.total > 1e6 ? ` · ${gb(j.done)} of ${gb(j.total)}` : j.total ? ` · ${j.done} of ${j.total}` : '';
-    set('#job', `
-      <div><b>${esc(j.title)}</b> · ${esc(j.step)}${amount}
-        ${j.running ? '' : j.error ? `<span class="bad"> · ${esc(j.error)}</span>` : '<span class="ok"> · finished</span>'}</div>
-      ${j.running ? `<progress ${pct == null ? '' : `value="${pct}" max="100"`} aria-label="progress"></progress>
-        <div style="margin-top:8px"><button onclick="act('/api/cancel')">Cancel</button></div>` : ''}
-      <pre>${esc(s.job.log) || 'no output yet'}</pre>`);
-  }
+    const live = j.state === 'queued' || j.state === 'running';
+    const end = {done: '<span class="ok"> · finished</span>', cancelled: '<span class="muted"> · cancelled</span>',
+      failed: `<span class="bad"> · ${esc(j.error)}</span>`, queued: '<span class="muted"> · waiting</span>'}[j.state] || '';
+    return `<div style="margin-bottom:8px"><b>${esc(j.title)}</b>${j.step ? ` · ${esc(j.step)}${amount}` : ''}${end}
+      ${live ? `<button onclick="act('/api/cancel', ${esc(JSON.stringify({id: j.id}))})">Cancel</button>` : ''}
+      ${j.state === 'running' ? `<progress ${pct == null ? '' : `value="${pct}" max="100"`} aria-label="progress"></progress>` : ''}</div>`;
+  }).join('') + (shown ? `<pre aria-label="log of ${esc(shown.title)}">${esc(s.task_log) || 'no output yet'}</pre>` : ''));
   // models
   if (!s.models.length) {
     set('#models', `<p class="muted">No GGUF models in <code>${esc(s.settings.models_dir)}</code>. Download one below or change the folder in the settings.</p>`);
@@ -166,12 +174,11 @@ function render() {
         const speed = m.measured_tokens_per_second != null ? `${tps(m.measured_tokens_per_second)} tokens/s measured`
           : a && !a.uniform && a.predicted_tokens_per_second != null ? `≈ ${tps(a.predicted_tokens_per_second)} tokens/s predicted` : '–';
         const f = esc(JSON.stringify({model: m.file}));
-        const dis = busy ? 'disabled' : '';
         const buttons = running ? `<button onclick="act('/api/stop')">Stop</button>`
-          : !a ? `<button class="primary" ${dis} onclick="act('/api/prepare', ${f})">Prepare</button>`
-          : `<button class="primary" ${dis} onclick="act('/api/start', ${f})">Start</button>`;
-        const more = a ? `<button ${dis} onclick="act('/api/prepare', ${f})" title="Run hotset auto again, e.g. after changing memory or context">Prepare again</button>`
-          + (a.plan ? `<button ${dis} onclick="act('/api/optimize', ${f})" title="Runs 24 short prompts to learn which experts they use, then plans again">Optimize</button>` : '') : '';
+          : !a ? `<button class="primary" onclick="act('/api/prepare', ${f})">Prepare</button>`
+          : `<button class="primary" onclick="act('/api/start', ${f})">Start</button>`;
+        const more = a ? `<button onclick="act('/api/prepare', ${f})" title="Run hotset auto again, e.g. after changing memory or context">Prepare again</button>`
+          + (a.plan ? `<button onclick="act('/api/optimize', ${f})" title="Runs 24 short prompts to learn which experts they use, then plans again">Optimize</button>` : '') : '';
         return `<tr><td>${esc(m.file)}</td><td>${gb(m.size)}</td><td>${placement}</td><td>${speed}</td><td style="white-space:nowrap">${buttons}${more}</td></tr>`;
       }).join('')}</tbody></table>`);
   }
@@ -180,20 +187,32 @@ function render() {
     const body = esc(JSON.stringify({repo: e.repo, files: e.files}));
     return `<div class="card"><b>${esc(e.name)}</b><span class="muted">${esc(e.note)}</span>
       <span>${gb(e.size)} · <span class="muted">${esc(e.repo)}</span></span>
-      <div>${e.local ? '<span class="ok">downloaded</span>' : `<button ${busy ? 'disabled' : ''} onclick="act('/api/download', ${body})">Download</button>`}</div></div>`;
+      <div>${e.local ? '<span class="ok">downloaded</span>' : `<button onclick="act('/api/download', ${body})">Download</button>`}</div></div>`;
   }).join(''));
   // api
-  const base = s.api;
+  const base = s.api, ids = s.models.filter(m => m.auto).map(m => m.file.replace(/\.gguf$/, ''));
+  const name = (s.server ? s.server.model.replace(/\.gguf$/, '') : '') || ids[0] || 'MODEL';
+  const lan = s.api_lan ? `<p>From other machines: <code>${esc(s.api_lan)}</code>. Every client, also on this machine, sends the key
+      <code>${esc(s.api_key)}</code>; the chat page asks for it in its settings.
+      <span class="warn">(not encrypted; anyone on the network who sees the traffic can read the key)</span></p>` : '';
+  const auth = s.api_key ? ` -H "Authorization: Bearer ${esc(s.api_key)}"` : '';
   set('#api', `
-    <p>OpenAI-compatible, on this machine only: <code>${esc(base)}</code> (any model name; the running model answers).</p>
-    <pre>curl ${esc(base)}/chat/completions -H "Content-Type: application/json" \\
-  -d '{"messages":[{"role":"user","content":"Hello"}]}'</pre>
+    ${s.api_error ? `<p class="bad">${esc(s.api_error)}</p>` : ''}
+    <p>OpenAI-compatible: <code>${esc(base)}</code>. The <code>model</code> of a request picks the model and starts it, or switches to it,
+      as needed; one model is in memory at a time. Prepared models: ${ids.length ? ids.map(i => `<code>${esc(i)}</code>`).join(' ') : '<span class="muted">none yet</span>'}.</p>
+    ${lan}
+    <pre>curl ${esc(base)}/chat/completions -H "Content-Type: application/json"${auth} \\
+  -d '{"model":"${esc(name)}","messages":[{"role":"user","content":"Hello"}]}'</pre>
     <pre>from openai import OpenAI
-client = OpenAI(base_url="${esc(base)}", api_key="none")
-print(client.chat.completions.create(model="local", messages=[{"role": "user", "content": "Hello"}]).choices[0].message.content)</pre>`);
+client = OpenAI(base_url="${esc(base)}", api_key="${s.api_key ? esc(s.api_key) : 'none'}")
+print(client.chat.completions.create(model="${esc(name)}", messages=[{"role": "user", "content": "Hello"}]).choices[0].message.content)</pre>`);
+  set('#hf-state', s.hf_login ? `token from ${esc(s.hf_login)}` : 'none set');
   // settings, once, so typing is not overwritten
   if (!settingsShown) {
-    for (const [k, v] of Object.entries(s.settings)) { const i = $(`#settings [name=${k}]`); if (i) i.value = v; }
+    for (const [k, v] of Object.entries(s.settings)) {
+      const i = $(`#settings [name=${k}]`);
+      if (i && i.type === 'checkbox') i.checked = v; else if (i) i.value = v;
+    }
     settingsShown = true;
   }
 }
@@ -201,10 +220,16 @@ print(client.chat.completions.create(model="local", messages=[{"role": "user", "
 $('#settings').addEventListener('submit', ev => {
   ev.preventDefault();
   const f = new FormData(ev.target), body = Object.fromEntries(f);
-  body.context = Number(body.context); body.api_port = Number(body.api_port);
+  body.context = Number(body.context); body.api_port = Number(body.api_port); body.lan = f.has('lan');
   post('/api/settings', body).then(() => { $('#saved').textContent = 'saved'; setTimeout(() => $('#saved').textContent = '', 2000); refresh(); })
     .catch(e => toast(e.message));
 });
+
+function saveToken(token) {
+  post('/api/hf-token', {token}).then(() => { $('#hf-token').value = ''; refresh(); }).catch(e => toast(e.message));
+}
+$('#hf').addEventListener('submit', ev => { ev.preventDefault(); saveToken($('#hf-token').value); });
+$('#hf-clear').addEventListener('click', () => saveToken(''));
 
 $('#find').addEventListener('click', async () => {
   const out = $('#files');

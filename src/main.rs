@@ -1,6 +1,7 @@
 //! hotset studio: a browser page to download MoE models, place their experts
 //! with `hotset auto`, and serve them through an OpenAI-compatible API.
 
+mod api;
 mod hf;
 mod job;
 mod models;
@@ -10,23 +11,24 @@ mod settings;
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response};
 
-use crate::job::{Ctx, Job};
+use crate::job::{Ctx, Queue};
 use crate::models::{CATALOG, work_dir};
-use crate::server::Server;
+use crate::server::{Server, View};
 use crate::settings::Settings;
 
 const PAGE: &str = include_str!("../ui/index.html");
-const USAGE: &str = "usage: hotset-studio [--port 8070] [--data DIR] [--no-open]";
+const USAGE: &str =
+    "usage: hotset-studio [--port 8070] [--host 127.0.0.1] [--data DIR] [--no-open]";
 /// Tokens generated per optimize prompt; 24 prompts give the few thousand
 /// decode tokens a plan needs.
 const OPTIMIZE_TOKENS: &str = "96";
@@ -35,17 +37,55 @@ const MEASURE_PROMPT: &str = "Write a Python function that checks whether a stri
 struct App {
     settings: Mutex<Settings>,
     settings_path: PathBuf,
-    job: Arc<Mutex<Job>>,
+    tasks: Queue,
+    /// Lock order: `active`, then `held`, then `server`.
     server: Mutex<Option<Server>>,
+    /// Set while a task needs the model server stopped; no server starts then.
+    held: Mutex<bool>,
+    /// API requests using the running model, which keep it from switching.
+    active: Mutex<usize>,
+    /// Signalled when `active` drops.
+    idle: Condvar,
+    /// Why the API port could not be opened.
+    api_error: Mutex<Option<String>>,
     /// Speed tests per model, tokens per second.
     measured: Mutex<HashMap<String, f64>>,
     port: u16,
+    /// The page listens on more than loopback, so any host name may reach it.
+    open: bool,
     /// Secret of this run that every `/api` request must carry, so other
     /// users and programs on the machine cannot drive the studio.
     token: String,
+    /// The API key clients send when other machines are allowed.
+    key: String,
 }
 
 type Reply = (u16, String);
+
+impl App {
+    fn data(&self) -> &Path {
+        self.settings_path
+            .parent()
+            .expect("the settings file is in a folder")
+    }
+
+    /// Port and LAN switch of the API.
+    fn api_address(&self) -> (u16, bool) {
+        let s = self.settings.lock().unwrap();
+        (s.api_port, s.lan)
+    }
+
+    fn server_view(&self) -> Option<View> {
+        self.server.lock().unwrap().as_ref().map(|s| s.view.clone())
+    }
+
+    /// The model of a server that has not stopped.
+    fn running_model(&self) -> Option<String> {
+        self.server_view()
+            .filter(|v| v.status != "stopped")
+            .map(|v| v.model)
+    }
+}
 
 fn main() {
     if let Err(e) = run() {
@@ -56,35 +96,60 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let (mut port, mut data, mut open) = (8070u16, settings::data_dir(), true);
+    let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" => port = args.next().and_then(|p| p.parse().ok()).ok_or(USAGE)?,
+            "--host" => host = args.next().and_then(|h| h.parse().ok()).ok_or(USAGE)?,
             "--data" => data = args.next().map(PathBuf::from).ok_or(USAGE)?,
             "--no-open" => open = false,
             _ => return Err(USAGE.into()),
         }
     }
     let settings_path = data.join("settings.json");
-    let http = tiny_http::Server::http(("127.0.0.1", port))
+    let http = tiny_http::Server::http((host, port))
         .map_err(|e| format!("port {port}: {e}; pass --port to use another"))?;
+    let logs = data.join("logs");
+    std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
     let app = Arc::new(App {
         settings: Mutex::new(Settings::load(&settings_path)?),
         settings_path,
-        job: Arc::default(),
+        tasks: Queue::new(logs.join("task.log")),
         server: Mutex::default(),
+        held: Mutex::default(),
+        active: Mutex::default(),
+        idle: Condvar::new(),
+        api_error: Mutex::default(),
         measured: Mutex::default(),
         port,
+        open: !host.is_loopback(),
         token: new_token(),
+        key: api::key(&data)?,
     });
     // The fragment reaches the page's script but never the server's logs.
-    let url = format!("http://127.0.0.1:{port}/#{}", app.token);
+    let shown = match host {
+        h if h.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        h => h,
+    };
+    let url = format!(
+        "http://{}/#{}",
+        std::net::SocketAddr::new(shown, port),
+        app.token
+    );
     println!("hotset studio on {url} (Ctrl+C stops it and its model server)");
+    if host.is_unspecified() {
+        if let Some(ip) = api::lan_ip() {
+            println!("from other machines: http://{ip}:{port}/#{}", app.token);
+        }
+    }
     if open {
         open_browser(&url);
     }
     let watcher = app.clone();
     std::thread::spawn(move || watch(&watcher));
+    let proxy = app.clone();
+    std::thread::spawn(move || api::serve(proxy));
     for mut request in http.incoming_requests() {
         let (status, body, kind) = match route(&app, &mut request) {
             Ok(Page::Html) => (200, PAGE.to_owned(), "text/html; charset=utf-8"),
@@ -138,7 +203,7 @@ fn route(app: &Arc<App>, request: &mut Request) -> Result<Page, Reply> {
             .find(|h| h.field.equiv(name))
             .map(|h| h.value.as_str().to_owned())
     };
-    if !host_allowed(header("Host").as_deref(), app.port) {
+    if !app.open && !host_allowed(header("Host").as_deref(), app.port) {
         return Err((
             403,
             "requests must name 127.0.0.1 or localhost as host".into(),
@@ -176,13 +241,36 @@ fn route(app: &Arc<App>, request: &mut Request) -> Result<Page, Reply> {
             *app.settings.lock().unwrap() = new;
             Ok(Page::Json(json!({})))
         }
+        (true, "/api/hf-token") => {
+            #[derive(Deserialize)]
+            struct Token {
+                token: String,
+            }
+            let token = parse::<Token>(&body)?.token;
+            let path = app.data().join(hf::TOKEN_FILE);
+            let token = token.trim();
+            if token.is_empty() {
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err((500, format!("{}: {e}", path.display())));
+                    }
+                    _ => {}
+                }
+            } else if hf::is_token(token) {
+                settings::write_private(&path, token).map_err(|e| (500, e))?;
+            } else {
+                return Err((400, "that is no Hugging Face token".into()));
+            }
+            Ok(Page::Json(json!({})))
+        }
         (true, "/api/files") => {
             #[derive(Deserialize)]
             struct Link {
                 link: String,
             }
             let (repo, file) = hf::parse(&parse::<Link>(&body)?.link).map_err(bad)?;
-            let choices = hf::list(&repo).map_err(|e| (502, e))?;
+            let token = hf::token(app.data()).map(|(t, _)| t);
+            let choices = hf::list(&repo, token.as_deref()).map_err(|e| (502, e))?;
             Ok(Page::Json(
                 json!({ "repo": repo, "file": file, "choices": choices }),
             ))
@@ -221,10 +309,7 @@ fn route(app: &Arc<App>, request: &mut Request) -> Result<Page, Reply> {
         }
         (true, "/api/start") => {
             let model = local_model(app, &body)?;
-            if app.job.lock().unwrap().running {
-                return Err((409, "wait for the running task or cancel it".into()));
-            }
-            start_server(app, &model).map_err(bad)?;
+            start_server(app, &model).map_err(|e| (409, e))?;
             Ok(Page::Json(json!({})))
         }
         (true, "/api/stop") => {
@@ -232,8 +317,8 @@ fn route(app: &Arc<App>, request: &mut Request) -> Result<Page, Reply> {
             Ok(Page::Json(json!({})))
         }
         (true, "/api/measure") => {
-            let model = match app.server.lock().unwrap().as_ref() {
-                Some(s) if s.view.status == "ready" => s.view.model.clone(),
+            let model = match app.server_view() {
+                Some(v) if v.status == "ready" => v.model,
                 _ => return Err((409, "start a model and wait until it is ready".into())),
             };
             let a = app.clone();
@@ -242,9 +327,15 @@ fn route(app: &Arc<App>, request: &mut Request) -> Result<Page, Reply> {
             })
         }
         (true, "/api/cancel") => {
-            let job = app.job.lock().unwrap();
-            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(Page::Json(json!({})))
+            #[derive(Deserialize)]
+            struct Id {
+                id: u64,
+            }
+            if app.tasks.cancel(parse::<Id>(&body)?.id) {
+                Ok(Page::Json(json!({})))
+            } else {
+                Err((404, "no such task is queued or running".into()))
+            }
         }
         _ => Err((404, format!("no {url}"))),
     }
@@ -281,15 +372,7 @@ fn start_job(
     title: String,
     work: impl FnOnce(&Ctx) -> Result<(), String> + Send + 'static,
 ) -> Result<Page, Reply> {
-    if app.job.lock().unwrap().running {
-        return Err((409, "another task is running".into()));
-    }
-    let dir = app.settings_path.with_file_name("logs");
-    std::fs::create_dir_all(&dir).map_err(|e| (500, format!("{}: {e}", dir.display())))?;
-    let log = dir.join("task.log");
-    std::fs::write(&log, "").map_err(|e| (500, format!("{}: {e}", log.display())))?;
-    Ctx::spawn(&app.job, title, log, work);
-    Ok(Page::Json(json!({})))
+    Ok(Page::Json(json!({ "id": app.tasks.push(title, work) })))
 }
 
 fn state(app: &App) -> Value {
@@ -313,20 +396,35 @@ fn state(app: &App) -> Value {
             v
         })
         .collect();
-    let job = app.job.lock().unwrap().clone();
-    let job_log = job::tail(&job.log, 12);
+    let tasks = app.tasks.list();
     let server = app.server.lock().unwrap().as_ref().map(|s| {
         let mut v = serde_json::to_value(&s.view).expect("view serializes");
         v["log"] = json!(job::tail(&s.log, 12));
         v
     });
+    let port = settings.api_port;
+    // The page carries the token of this run, so it may show the key.
+    let (lan, key) = if settings.lan {
+        let ip = api::lan_ip().map_or("<this machine>".into(), |ip| ip.to_string());
+        (
+            Some(format!("http://{ip}:{port}/v1")),
+            Some(app.key.clone()),
+        )
+    } else {
+        (None, None)
+    };
     json!({
         "settings": settings,
         "models": models,
         "catalog": catalog,
-        "job": if job.title.is_empty() { Value::Null } else { json!({ "log": job_log, "job": job }) },
+        "tasks": tasks,
+        "task_log": if tasks.is_empty() { String::new() } else { job::tail(app.tasks.log(), 12) },
         "server": server,
-        "api": format!("http://127.0.0.1:{}/v1", settings.api_port),
+        "api": format!("http://127.0.0.1:{port}/v1"),
+        "api_lan": lan,
+        "api_key": key,
+        "api_error": app.api_error.lock().unwrap().clone(),
+        "hf_login": hf::token(app.data()).map(|(_, source)| source),
     })
 }
 
@@ -339,7 +437,7 @@ fn watch(app: &App) {
         });
         if let Some((id, port)) = live {
             let polled = server::poll(port);
-            // Every server uses the same port: only the one polled takes it.
+            // A server started meanwhile is not the one polled.
             if let Some(s) = app.server.lock().unwrap().as_mut().filter(|s| s.id() == id) {
                 s.update(polled);
             }
@@ -348,35 +446,50 @@ fn watch(app: &App) {
     }
 }
 
+/// Starts `model`'s server in place of the running one, on a free port of
+/// this machine the API forwards to.
 fn start_server(app: &App, model: &str) -> Result<(), String> {
+    let held = app.held.lock().unwrap();
+    if *held {
+        return Err("a task is preparing a model; try again when it is done".into());
+    }
     stop_server(app);
     let settings = app.settings.lock().unwrap().clone();
     let auto = models::read_auto(&settings.models_dir, model)
         .ok_or_else(|| format!("prepare {model} first"))?;
-    // Another server on the port would answer the health checks for ours.
-    TcpListener::bind(("127.0.0.1", settings.api_port)).map_err(|e| {
-        format!(
-            "API port {}: {e}; choose another in the settings",
-            settings.api_port
-        )
-    })?;
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| format!("no free port for the model server: {e}"))?
+        .port();
     let log = work_dir(&settings.models_dir, model).join("server.log");
     let server = Server::start(
         &settings.program("hotset-server"),
         &auto.serve,
         model,
-        settings.api_port,
+        port,
         log,
     )?;
     *app.server.lock().unwrap() = Some(server);
+    drop(held);
     Ok(())
 }
 
-/// Runs `work` with the server stopped, since hotset plans for the memory
-/// free now, and starts it again afterwards, also when `work` failed.
+/// Runs `work` with the server stopped and none starting, since hotset
+/// plans for the memory free now, and starts the stopped one again
+/// afterwards, also when `work` failed.
 fn paused(app: &App, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    *app.held.lock().unwrap() = true;
+    // Answers being written finish first, up to the time a switch waits.
+    let active = app.active.lock().unwrap();
+    let active = app
+        .idle
+        .wait_timeout_while(active, api::LOAD_WAIT, |n| *n > 0)
+        .unwrap()
+        .0;
     let was = stop_server(app);
+    drop(active);
     let done = work();
+    *app.held.lock().unwrap() = false;
     let restarted = was.map_or(Ok(()), |model| start_server(app, &model));
     done.and(restarted)
 }
@@ -391,7 +504,11 @@ fn stop_server(app: &App) -> Option<String> {
 
 fn download(app: &App, ctx: &Ctx, repo: &str, paths: &[String]) -> Result<(), String> {
     ctx.step(format!("listing {repo}"), 0, 0);
-    let remote: Vec<hf::RemoteFile> = hf::list(repo)?.into_iter().flat_map(|c| c.files).collect();
+    let token = hf::token(app.data()).map(|(t, _)| t);
+    let remote: Vec<hf::RemoteFile> = hf::list(repo, token.as_deref())?
+        .into_iter()
+        .flat_map(|c| c.files)
+        .collect();
     let files = paths
         .iter()
         .map(|p| {
@@ -425,8 +542,6 @@ fn download(app: &App, ctx: &Ctx, repo: &str, paths: &[String]) -> Result<(), St
         remove_old_parts(&dir, name, &part);
         if std::fs::metadata(&part).map_or(0, |m| m.len()) != f.size {
             ctx.step(format!("downloading {name}"), base, total);
-            // shortcut: no Hugging Face login, so gated models do not download;
-            // pass a token header here when users ask for them.
             let mut curl = Command::new("curl");
             curl.args([
                 "-fL",
@@ -435,13 +550,16 @@ fn download(app: &App, ctx: &Ctx, repo: &str, paths: &[String]) -> Result<(), St
                 "5",
                 "-C",
                 "-",
+                "-K",
+                "-",
                 "-A",
                 "hotset-studio",
                 "-o",
             ])
             .arg(&part)
             .arg(hf::url(repo, &f.path));
-            ctx.run(curl, Some((&part, base)))?;
+            let config = hf::curl_config(token.as_deref());
+            ctx.run(curl, Some(&config), Some((&part, base)))?;
         }
         let got = std::fs::metadata(&part).map_or(0, |m| m.len());
         if got != f.size {
@@ -503,7 +621,7 @@ fn prepare(app: &App, ctx: &Ctx, model: &str) -> Result<(), String> {
         0,
         0,
     );
-    ctx.run(auto, None)
+    ctx.run(auto, None, None)
 }
 
 /// Records how mixed prompts route, then plans from that.
@@ -555,7 +673,7 @@ fn record(
             ])
             .arg("--trace")
             .arg(&trace);
-        ctx.run(generate, None)?;
+        ctx.run(generate, None, None)?;
         files.push(trace);
     }
     ctx.step("joining the traces", n, n);
@@ -565,12 +683,13 @@ fn record(
         .arg("--out")
         .arg(work.join("own.hst"))
         .args(&files);
-    ctx.run(merge, None)?;
+    ctx.run(merge, None, None)?;
     prepare(app, ctx, model)
 }
 
 fn measure(app: &App, ctx: &Ctx, model: &str) -> Result<(), String> {
-    let port = app.settings.lock().unwrap().api_port;
+    // Keeps API requests for other models from switching it away meanwhile.
+    let (_lease, port) = api::lease(app, Some(model)).map_err(|(_, e)| e)?;
     ctx.step("generating 128 tokens", 0, 0);
     let body = json!({
         "messages": [{ "role": "user", "content": MEASURE_PROMPT }],
